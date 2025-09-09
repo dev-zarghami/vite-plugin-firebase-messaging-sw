@@ -1,27 +1,33 @@
 {
-  "name": "vite-plugin-robots-txt",
+  "name": "vite-plugin-firebase-messaging-sw",
   "version": "0.1.0",
-  "description": "Generate robots.txt for Vite with env-aware policies and dev no-store preview.",
+  "description": "Vite plugin to generate a Firebase Cloud Messaging service worker with env-aware configs and dev no-store preview.",
   "keywords": [
     "vite",
     "plugin",
-    "robots.txt",
+    "firebase",
+    "messaging",
+    "service-worker",
+    "pwa",
+    "push",
+    "notifications",
     "sveltekit",
-    "seo"
+    "react",
+    "vue"
   ],
   "license": "MIT",
-  "author": "Kebrin",
+  "author": "dev.zarghami@gmail.com",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dev-zarghami/vite-plugin-robots-txt.git"
+    "url": "git+https://github.com/dev-zarghami/vite-plugin-firebase-messaging-sw.git"
   },
   "bugs": {
-    "url": "https://github.com/dev-zarghami/vite-plugin-robots-txt/issues"
+    "url": "https://github.com/dev-zarghami/vite-plugin-firebase-messaging-sw/issues"
   },
   "publishConfig": {
     "access": "public"
   },
-  "homepage": "https://github.com/dev-zarghami/vite-plugin-robots-txt#readme",
+  "homepage": "https://github.com/dev-zarghami/vite-plugin-firebase-messaging-sw#readme",
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
