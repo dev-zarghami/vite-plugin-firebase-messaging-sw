@@ -1,14 +1,17 @@
-// vite/plugins/generate-firebase-messaging-sw.ts
+import fs from "node:fs";
 import path from "node:path";
-import type {Plugin, ResolvedConfig, ViteDevServer} from "vite";
-import {
-    createLogger,
-    formatBytes,
-    resolveOutputPath,
-    sha256,
-    writeFileIfChanged,
-    NOW_ISO,
-} from "./helper";
+import crypto from "node:crypto";
+import type {Plugin, ResolvedConfig, ViteDevServer, Logger} from "vite";
+
+/**
+ * ---------------------------------------------------------------------------
+ *  Vite Plugin: vite-plugin-firebase-messaging-sw
+ *  - Emits firebase-messaging SW in build (generateBundle)
+ *  - Serves fresh SW in dev at /<filename> with no-store + ETag
+ *  - Optionally mirrors to disk (both dev & prod) via outputDir
+ *  - Unified style, Vite logger, no external helpers
+ * ---------------------------------------------------------------------------
+ */
 
 // ----------------- types -----------------
 
@@ -25,18 +28,16 @@ export type FirebaseConfig = {
 };
 
 export type FcmSwOptions = {
-    outputDir?: string; // where to mirror file (default: "static")
-    filename?: string; // default: "firebase-messaging-sw.js"
-    firebaseCompatVersion?: string; // default: "9.22.2"
+    outputDir?: string;                      // where to mirror file (default: undefined = no mirror)
+    filename?: string;                       // default: "firebase-messaging-sw.js"
+    firebaseCompatVersion?: string;          // default: "9.22.2"
     firebase:
         | FirebaseConfig
-        | ((
-        ctx: {
-            mode: "development" | "production";
-            command: "serve" | "build";
-            config: ResolvedConfig;
-        },
-    ) => FirebaseConfig);
+        | ((ctx: {
+        mode: "development" | "production";
+        command: "serve" | "build";
+        config: ResolvedConfig;
+    }) => FirebaseConfig);
     meta?: {
         appEnv?: string;
         target?: string;
@@ -52,25 +53,47 @@ export type FcmSwOptions = {
     transform?: (code: string) => string;
 };
 
-const DEFAULTS: Required<
-    Pick<FcmSwOptions, "outputDir" | "filename" | "firebaseCompatVersion">
-> = {
-    outputDir: "static",
+// ----------------- local utils -----------------
+
+const NOW_ISO = () => new Date().toISOString();
+
+const DEFAULTS = {
     filename: "firebase-messaging-sw.js",
     firebaseCompatVersion: "9.22.2",
 };
 
-// ----------------- helpers -----------------
+function sha256(input: string | Buffer) {
+    return crypto.createHash("sha256").update(input).digest("hex");
+}
+
+function weakEtag(content: string) {
+    const hash = crypto.createHash("sha1").update(content).digest("hex");
+    return `W/"${hash}"`;
+}
+
+function ensureDir(dir: string) {
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, {recursive: true});
+}
+
+async function writeFileIfChanged(filePath: string, content: string, logger: Logger) {
+    try {
+        const existed = fs.existsSync(filePath);
+        const prev = existed ? await fs.promises.readFile(filePath, "utf8") : null;
+        if (prev === content) {
+            logger.info?.(`[fcm-sw] no changes: ${filePath}`);
+            return false;
+        }
+    } catch {
+        // ignore
+    }
+    ensureDir(path.dirname(filePath));
+    await fs.promises.writeFile(filePath, content, "utf8");
+    logger.info(`[fcm-sw] wrote ${filePath}`);
+    return true;
+}
 
 function validateFirebaseConfig(cfg: FirebaseEnvCfg): asserts cfg is Record<string, string> {
-    const required = [
-        "apiKey",
-        "authDomain",
-        "projectId",
-        "storageBucket",
-        "messagingSenderId",
-        "appId",
-    ] as const;
+    const required = ["apiKey", "authDomain", "projectId", "storageBucket", "messagingSenderId", "appId"] as const;
     const missing = required.filter((k) => !cfg[k]);
     if (missing.length) {
         throw new Error(`Missing Firebase configs: ${missing.join(", ")}`);
@@ -89,7 +112,7 @@ function jsMinifySimple(code: string) {
     );
 }
 
-// ----------------- template builder -----------------
+// ----------------- template -----------------
 
 function buildSwTemplate(meta: {
     appEnv: string;
@@ -100,8 +123,7 @@ function buildSwTemplate(meta: {
     analytics: Required<NonNullable<FcmSwOptions["analytics"]>>;
     compatVersion: string;
 }) {
-    const {appEnv, target, swVersion, generatedAt, firebase, analytics, compatVersion} =
-        meta;
+    const {appEnv, target, swVersion, generatedAt, firebase, analytics, compatVersion} = meta;
 
     return `/* Auto-generated at ${generatedAt} */
 importScripts("https://www.gstatic.com/firebasejs/${compatVersion}/firebase-app-compat.js");
@@ -127,7 +149,29 @@ importScripts("https://www.gstatic.com/firebasejs/${compatVersion}/firebase-mess
     srcValue: "${esc(analytics.srcValue)}"
   };
 
-  // ... trimmed for brevity (your full SW logic goes here) ...
+  const firebaseConfig = ${JSON.stringify(firebase, null, 2)};
+  firebase.initializeApp(firebaseConfig);
+  const messaging = firebase.messaging();
+
+  // Example background handler (customize):
+  messaging.onBackgroundMessage((payload) => {
+    log("onBackgroundMessage", payload);
+
+    const title = payload.notification?.title || "Notification";
+    const options = {
+      body: payload.notification?.body || "",
+      icon: payload.notification?.icon || "/icons/icon-192x192.png",
+      data: payload.data || {},
+    };
+
+    self.registration.showNotification(title, options);
+  });
+
+  self.addEventListener("notificationclick", (event) => {
+    event.notification.close();
+    const url = (event.notification?.data && event.notification.data.url) || "/";
+    event.waitUntil(clients.openWindow(url));
+  });
 })();
 `;
 }
@@ -135,12 +179,8 @@ importScripts("https://www.gstatic.com/firebasejs/${compatVersion}/firebase-mess
 // ----------------- plugin -----------------
 
 export function generateFirebaseMessagingSw(options: FcmSwOptions): Plugin {
-    const log = createLogger("fcm-sw");
-
-    const outputDir = options.outputDir ?? DEFAULTS.outputDir;
     const filename = options.filename ?? DEFAULTS.filename;
     const compatVersion = options.firebaseCompatVersion ?? DEFAULTS.firebaseCompatVersion;
-
     const analytics = {
         impressionUrl: options.analytics?.impressionUrl ?? "",
         openUrl: options.analytics?.openUrl ?? "",
@@ -149,17 +189,19 @@ export function generateFirebaseMessagingSw(options: FcmSwOptions): Plugin {
         srcValue: options.analytics?.srcValue ?? "fcm",
     };
 
-    let resolvedConfig: ResolvedConfig;
+    let config!: ResolvedConfig;
+    let logger!: Logger;
     let mode: "development" | "production" = "production";
     let command: "serve" | "build" = "build";
     let root = process.cwd();
+
     let lastCode = "";
     let lastEtag = "";
 
     const resolveFirebaseConfig = (): FirebaseConfig => {
         const provided =
             typeof options.firebase === "function"
-                ? options.firebase({mode, command, config: resolvedConfig})
+                ? options.firebase({mode, command, config})
                 : options.firebase;
 
         const envFallback = {
@@ -200,7 +242,7 @@ export function generateFirebaseMessagingSw(options: FcmSwOptions): Plugin {
             swVersion,
             generatedAt,
             firebase,
-            analytics,
+            analytics: analytics as Required<NonNullable<FcmSwOptions["analytics"]>>,
             compatVersion,
         });
 
@@ -208,7 +250,7 @@ export function generateFirebaseMessagingSw(options: FcmSwOptions): Plugin {
         if (options.transform) code = options.transform(code);
 
         lastCode = code;
-        lastEtag = sha256(code).slice(0, 12);
+        lastEtag = weakEtag(code);
         return {code, etag: lastEtag};
     };
 
@@ -216,41 +258,35 @@ export function generateFirebaseMessagingSw(options: FcmSwOptions): Plugin {
         name: "vite-plugin-firebase-messaging-sw",
         apply: () => true,
 
-        configResolved(config) {
-            resolvedConfig = config;
-            mode = (config.mode as "development" | "production") ?? "production";
-            command = config.command as "serve" | "build";
-            root = config.root ?? process.cwd();
+        configResolved(resolved) {
+            config = resolved;
+            logger = resolved.logger;
+            mode = (resolved.mode as "development" | "production") ?? "production";
+            command = resolved.command as "serve" | "build";
+            root = resolved.root ?? process.cwd();
         },
 
-        buildStart() {
+        async buildStart() {
             try {
                 const {code} = buildOnce();
-                // Optionally mirror to disk
-                const outPath = resolveOutputPath(path.resolve(root, outputDir), filename);
-                writeFileIfChanged(outPath, code)
+                if (options.outputDir) {
+                    const outPath = path.resolve(root, options.outputDir, filename);
+                    await writeFileIfChanged(outPath, code, logger);
+                }
             } catch (e: any) {
-                log.warn("Error generating Firebase SW", {err: e?.message || String(e)});
+                logger.error(`[fcm-sw] buildStart error: ${e?.message || String(e)}`);
                 throw e;
             }
         },
 
         generateBundle() {
             const {code} = buildOnce();
-            this.emitFile({
-                type: "asset",
-                fileName: filename,
-                source: code,
-            });
-            log.info("FCM SW emitted", {
-                file: filename,
-                size: formatBytes(Buffer.byteLength(code)),
-                etag: lastEtag,
-            });
+            this.emitFile({type: "asset", fileName: filename, source: code});
+            logger.info(`[fcm-sw] emitted ${filename}`);
         },
 
         configureServer(server: ViteDevServer) {
-            const base = (resolvedConfig?.base ?? "/").replace(/\/+$/, "/");
+            const base = (config?.base ?? "/").replace(/\/+$/, "/");
             const route = path.posix.join(base, filename);
 
             server.middlewares.use(route, (_req, res) => {
@@ -268,7 +304,7 @@ export function generateFirebaseMessagingSw(options: FcmSwOptions): Plugin {
                 }
             });
 
-            log.info(`dev route mounted → ${route} (no-store)`);
+            logger.info(`[fcm-sw] dev route mounted → ${route} (no-store)`);
         },
     };
 }
